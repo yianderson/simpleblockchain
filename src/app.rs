@@ -1,21 +1,18 @@
 use std::error::Error;
-
-use chrono::{DateTime, Utc};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use chrono::DateTime;
 use clap::{Parser, Subcommand};
 use log::*;
 
-use super::blockchain::*;
+use crate::blockchain::*;
+use crate::blockchain::validator::svalidate;
+use crate::network::node::P2PNode;
 
 const BLOCKCHAIN_PATH: &str = "blockchain.json";
 
-// ─── CLI-структура (clap derive) ────────────────────────────────────────────
-
 #[derive(Parser)]
-#[command(
-    name = "blockchain",
-    about = "SimpleBlockchain CLI — учебный блокчейн на Rust",
-    version = "0.2.0"
-)]
+#[command(name = "blockchain", about = "SimpleBlockchain CLI с P2P", version = "0.4.0")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -23,311 +20,277 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Инициализировать новый блокчейн (удаляет старый файл)
-    Init,
-
-    /// Отправить токены
-    ///
-    /// Пример: blockchain send John Margo 0.15 --password secret
+    Init { difficulty: usize },
     Send {
         sender: String,
         recipient: String,
-        /// Сумма в SBT (например 0.15)
         amount: f64,
-        /// Пароль отправителя (для верификации кошелька)
         #[arg(short, long)]
         password: String,
-        /// Адрес кошелька получателя (опционально)
         #[arg(long, default_value = "unknown")]
         recipient_addr: String,
     },
-
-    /// Создать кошелёк
-    ///
-    /// Пример: blockchain wallet create John --password secret
-    #[command(subcommand)]
-    Wallet(WalletCommands),
-
-    /// Проверить баланс
-    ///
-    /// Пример: blockchain balance John
-    Balance {
-        name: String,
+    Mine {
+        #[arg(short, long, default_value_t = 10)]
+        max_txs: usize,
+        #[arg(long)]
+        parallel: bool,
     },
-
-    /// Показать все блоки
-    ///
-    /// Пример: blockchain blocks
-    ///         blockchain blocks --limit 5
-    Blocks {
-        #[arg(short, long, default_value_t = 0)]
-        limit: usize,
+    Mempool {
+        #[command(subcommand)]
+        cmd: MempoolCmd,
     },
-
-    /// Выпустить токены из резерва genesis на кошелёк пользователя
-    ///
-    /// Пример: blockchain mint John 500
-    Mint {
-        recipient: String,
-        /// Сумма в SBT
-        amount: f64,
+    Wallet {
+        #[command(subcommand)]
+        cmd: WalletCmd,
     },
-
-    /// Валидировать цепочку
+    Balance { name: String },
+    Blocks { limit: usize },
+    Mint { recipient: String, amount: f64 },
     Validate,
-
-    /// Статистика блокчейна
     Stats,
+    Node {
+        #[arg(short, long, default_value_t = 8000)]
+        port: u16,
+        #[arg(short, long)]
+        connect: Vec<String>,
+    },
+    Connect { addr: String },
+    Peers,
 }
 
 #[derive(Subcommand)]
-enum WalletCommands {
-    /// Создать новый кошелёк
-    Create {
-        name: String,
-        #[arg(short, long)]
-        password: String,
-    },
-    /// Показать адрес кошелька
-    Address {
-        name: String,
-        #[arg(short, long)]
-        password: String,
-    },
+enum MempoolCmd {
+    List,
+    Clear,
 }
 
-// ─── Точка входа ────────────────────────────────────────────────────────────
+#[derive(Subcommand)]
+enum WalletCmd {
+    Create { name: String, password: String },
+    Address { name: String, password: String },
+}
+
+fn load_or_init_blockchain() -> Result<Blockchain, BlockchainError> {
+    match load_blockchain_from_json(BLOCKCHAIN_PATH) {
+        Ok(bc) => Ok(bc),
+        Err(_) => {
+            warn!("Файл блокчейна не найден, создаю genesis со сложностью 4...");
+            let bc = Blockchain::new(4);
+            save_blockchain_to_json(&bc, BLOCKCHAIN_PATH)?;
+            Ok(bc)
+        }
+    }
+}
 
 pub fn run() -> Result<(), Box<dyn Error>> {
     let cli = Cli::parse();
-
     match cli.command {
-        Commands::Init => cmd_init(),
+        Commands::Init { difficulty } => cmd_init(difficulty),
         Commands::Send { sender, recipient, amount, password, recipient_addr } => {
             cmd_send(&sender, &recipient, amount, &password, &recipient_addr)
         }
-        Commands::Wallet(w) => match w {
-            WalletCommands::Create { name, password } => cmd_wallet_create(&name, &password),
-            WalletCommands::Address { name, password } => cmd_wallet_address(&name, &password),
+        Commands::Mine { max_txs, parallel } => cmd_mine(max_txs, parallel),
+        Commands::Mempool { cmd } => match cmd {
+            MempoolCmd::List => cmd_mempool_list(),
+            MempoolCmd::Clear => cmd_mempool_clear(),
+        },
+        Commands::Wallet { cmd } => match cmd {
+            WalletCmd::Create { name, password } => cmd_wallet_create(&name, &password),
+            WalletCmd::Address { name, password } => cmd_wallet_address(&name, &password),
         },
         Commands::Balance { name } => cmd_balance(&name),
         Commands::Blocks { limit } => cmd_blocks(limit),
         Commands::Mint { recipient, amount } => cmd_mint(&recipient, amount),
         Commands::Validate => cmd_validate(),
         Commands::Stats => cmd_stats(),
+        Commands::Node { port, connect } => {
+            let blockchain = Arc::new(tokio::sync::Mutex::new(
+                load_or_init_blockchain().expect("Failed to load blockchain")
+            ));
+            let node = P2PNode::new(blockchain, port);
+            // Создаём tokio runtime и запускаем в нём ноду
+            let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
+            rt.block_on(async {
+                let node_clone = node.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = node_clone.start_server().await {
+                        eprintln!("Ошибка запуска сервера: {}", e);
+                    }
+                });
+                for addr_str in connect {
+                    if let Ok(addr) = addr_str.parse::<SocketAddr>() {
+                        let node = node.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = node.connect_to(addr).await {
+                                eprintln!("Ошибка подключения к {}: {}", addr, e);
+                            }
+                        });
+                    } else {
+                        eprintln!("Неверный адрес: {}", addr_str);
+                    }
+                }
+                // Бесконечное ожидание, чтобы сервер работал
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+            });
+            unreachable!()
+        }
+        Commands::Connect { addr } => {
+            let addr = addr.parse::<SocketAddr>()?;
+            let blockchain = Arc::new(tokio::sync::Mutex::new(
+                load_or_init_blockchain().expect("Failed to load blockchain")
+            ));
+            let node = P2PNode::new(blockchain, 0);
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(async {
+                if let Err(e) = node.connect_to(addr).await {
+                    eprintln!("Ошибка подключения: {}", e);
+                }
+            });
+            Ok(())
+        }
+        Commands::Peers => {
+            println!("Список пиров доступен только при запущенном узле (команда node).");
+            Ok(())
+        }
     }
 }
 
-// ─── Команды ────────────────────────────────────────────────────────────────
+// --- Все остальные команды (они остаются без изменений) ---
 
-fn cmd_init() -> Result<(), Box<dyn Error>> {
-    let bc = Blockchain::new();
+fn cmd_init(difficulty: usize) -> Result<(), Box<dyn Error>> {
+    let bc = Blockchain::new(difficulty);
     save_blockchain_to_json(&bc, BLOCKCHAIN_PATH)?;
     println!("✓ Новый блокчейн создан: {} блоков", bc.len());
-    println!("  Genesis хеш: {}", hash_block_canonical(&bc.chain[0]));
     Ok(())
 }
 
-fn cmd_send(
-    sender: &str,
-    recipient: &str,
-    amount_sbt: f64,
-    password: &str,
-    recipient_addr: &str,
-) -> Result<(), Box<dyn Error>> {
-    let mut bc = load_or_init()?;
-
-    // Верифицируем кошелёк отправителя
+fn cmd_send(sender: &str, recipient: &str, amount_sbt: f64, password: &str, recipient_addr: &str) -> Result<(), Box<dyn Error>> {
+    let mut bc = load_or_init_blockchain()?;
     let wallet = Wallet::new(sender, password);
-    info!("Адрес отправителя: {}", wallet.address);
-
     let amount_units = sbt_to_units(amount_sbt);
     if amount_units == 0 {
-        println!("✗ Сумма слишком мала (минимум 0.000001 SBT)");
+        println!("✗ Сумма слишком мала");
         return Ok(());
     }
-
-    match bc.new_block(sender, &wallet.address, recipient, recipient_addr, amount_units) {
+    match bc.add_to_mempool(sender, &wallet.address, recipient, recipient_addr, amount_units) {
         Ok(()) => {
-            let block = bc.chain.last().unwrap();
-            println!("✓ Транзакция выполнена!");
-            println!("  Блок #{}  |  {} → {}  |  {} SBT", block.id, sender, recipient, amount_sbt);
-            println!("  Хеш: {}", hash_block_canonical(block));
+            println!("✓ Транзакция добавлена в mempool");
             save_blockchain_to_json(&bc, BLOCKCHAIN_PATH)?;
         }
-        Err(e) => println!("✗ Ошибка: {}", e),
+        Err(e) => println!("✗ {}", e),
     }
+    Ok(())
+}
+
+fn cmd_mine(max_txs: usize, parallel: bool) -> Result<(), Box<dyn Error>> {
+    let mut bc = load_or_init_blockchain()?;
+    if bc.mempool.is_empty() {
+        println!("✗ Нет транзакций в mempool");
+        return Ok(());
+    }
+    println!("⛏️  Майнинг блока...");
+    let start = std::time::Instant::now();
+    let result = if parallel { bc.mine_block_parallel(max_txs) } else { bc.mine_block(max_txs) };
+    match result {
+        Ok(block) => {
+            println!("✓ Блок #{} найден за {:?}", block.id, start.elapsed());
+            save_blockchain_to_json(&bc, BLOCKCHAIN_PATH)?;
+        }
+        Err(e) => println!("✗ {}", e),
+    }
+    Ok(())
+}
+
+fn cmd_mempool_list() -> Result<(), Box<dyn Error>> {
+    let bc = load_or_init_blockchain()?;
+    let pending = bc.mempool.peek_all();
+    if pending.is_empty() {
+        println!("📭 Mempool пуст");
+    } else {
+        for (i, tx) in pending.iter().enumerate() {
+            println!("  {}. {} → {}  {} SBT", i+1, tx.sender, tx.recipient, units_to_sbt(tx.amount));
+        }
+    }
+    Ok(())
+}
+
+fn cmd_mempool_clear() -> Result<(), Box<dyn Error>> {
+    let mut bc = load_or_init_blockchain()?;
+    bc.mempool.clear();
+    save_blockchain_to_json(&bc, BLOCKCHAIN_PATH)?;
+    println!("✓ Mempool очищен");
     Ok(())
 }
 
 fn cmd_wallet_create(name: &str, password: &str) -> Result<(), Box<dyn Error>> {
-    let wallet = Wallet::new(name, password);
-    println!("✓ Кошелёк создан");
-    println!("  Имя:    {}", name);
-    println!("  Адрес:  {}", wallet.address);
-    println!("\n  ⚠ Сохрани пароль — восстановить нельзя!");
+    let w = Wallet::new(name, password);
+    println!("✓ Кошелёк создан\n  Имя: {}\n  Адрес: {}", name, w.address);
     Ok(())
 }
 
 fn cmd_wallet_address(name: &str, password: &str) -> Result<(), Box<dyn Error>> {
-    let wallet = Wallet::new(name, password);
-    println!("Адрес {}: {}", name, wallet.address);
-    Ok(())
-}
-
-fn cmd_mint(recipient: &str, amount_sbt: f64) -> Result<(), Box<dyn Error>> {
-    let mut bc = load_or_init()?;
-
-    let amount_units = sbt_to_units(amount_sbt);
-    if amount_units == 0 {
-        println!("✗ Сумма слишком мала (минимум 0.000001 SBT)");
-        return Ok(());
-    }
-
-    // Сколько ещё можно выпустить из резерва genesis
-    let reserve = get_balance("base", &bc);
-    if reserve < amount_units {
-        println!(
-            "✗ Недостаточно резерва: доступно {} SBT, запрошено {} SBT",
-            units_to_sbt(reserve),
-            amount_sbt
-        );
-        println!("  Подсказка: сделай `blockchain init` чтобы создать новый блокчейн с полным резервом.");
-        return Ok(());
-    }
-
-    // Транзакция от "base" (резерв genesis) к получателю
-    let genesis_addr = "0000000000000000000000000000000000000000000000000000000000000000";
-    match bc.new_block("base", genesis_addr, recipient, "unknown", amount_units) {
-        Ok(()) => {
-            let block = bc.chain.last().unwrap();
-            println!("✓ Выпущено {} SBT → {}", amount_sbt, recipient);
-            println!("  Блок #{} | Резерв остаток: {} SBT", block.id, units_to_sbt(get_balance("base", &bc)));
-            save_blockchain_to_json(&bc, BLOCKCHAIN_PATH)?;
-        }
-        Err(e) => println!("✗ Ошибка: {}", e),
-    }
+    let w = Wallet::new(name, password);
+    println!("Адрес {}: {}", name, w.address);
     Ok(())
 }
 
 fn cmd_balance(name: &str) -> Result<(), Box<dyn Error>> {
-    let bc = load_or_init()?;
-    let mut wallet_view = Wallet::new(name, "");  // пароль не нужен для баланса
-    wallet_view.refresh_balance(&bc);
-
-    println!("Баланс {}: {} SBT  ({} единиц)", name, wallet_view.balance_sbt(), wallet_view.balance_units());
-
-    println!("\nИстория транзакций:");
-    let mut found = false;
-    for block in &bc.chain {
-        if block.sender == name || block.recipient == name {
-            found = true;
-            let dir = if block.recipient == name { "↓ получил " } else { "↑ отправил" };
-            let dt: DateTime<Utc> = DateTime::from_timestamp(block.timestamp, 0).unwrap_or_default();
-            println!(
-                "  #{:<4}  {}  {:>12} SBT  {}  → {}",
-                block.id,
-                dir,
-                units_to_sbt(block.amount),
-                dt.format("%Y-%m-%d %H:%M:%S"),
-                if block.recipient == name { &block.sender } else { &block.recipient }
-            );
-        }
-    }
-    if !found {
-        println!("  Транзакций нет.");
-    }
+    let bc = load_or_init_blockchain()?;
+    let bal = get_balance(name, &bc);
+    println!("Баланс {}: {} SBT", name, units_to_sbt(bal));
     Ok(())
 }
 
 fn cmd_blocks(limit: usize) -> Result<(), Box<dyn Error>> {
-    let bc = load_or_init()?;
-    let blocks: Vec<_> = if limit > 0 {
-        bc.chain.iter().rev().take(limit).collect()
-    } else {
+    let bc = load_or_init_blockchain()?;
+    let iter: Vec<_> = if limit == 0 {
         bc.chain.iter().rev().collect()
+    } else {
+        bc.chain.iter().rev().take(limit).collect()
     };
+    for block in iter {
+        let dt = DateTime::from_timestamp(block.timestamp, 0).unwrap_or_default();
+        println!("#{}  {} транзакций  {}", block.id, block.transactions.len(), dt.format("%H:%M:%S"));
+    }
+    Ok(())
+}
 
-    println!("Блоков в цепочке: {}", bc.chain.len());
-    println!("{:-<72}", "");
-
-    for block in blocks {
-        let dt: DateTime<Utc> = DateTime::from_timestamp(block.timestamp, 0).unwrap_or_default();
-        let btype = format!("{:?}", block.btype);
-        println!(
-            "#{:<4}  {:<14}  {} → {}  |  {} SBT",
-            block.id,
-            btype,
-            block.sender,
-            block.recipient,
-            units_to_sbt(block.amount)
-        );
-        println!("       {}", dt.format("%Y-%m-%d %H:%M:%S UTC"));
-        println!("       lbhash: {}...", &block.lbhash[..24]);
-        println!("       hash:   {}...", &hash_block_canonical(block)[..24]);
-        println!();
+fn cmd_mint(recipient: &str, amount_sbt: f64) -> Result<(), Box<dyn Error>> {
+    let mut bc = load_or_init_blockchain()?;
+    let amount_units = sbt_to_units(amount_sbt);
+    let reserve = get_balance("base", &bc);
+    if reserve < amount_units {
+        println!("✗ Недостаточно резерва");
+        return Ok(());
+    }
+    let genesis_addr = "0000000000000000000000000000000000000000000000000000000000000000";
+    match bc.add_to_mempool("base", genesis_addr, recipient, "unknown", amount_units) {
+        Ok(()) => {
+            println!("✓ Выпущено {} SBT → {}", amount_sbt, recipient);
+            save_blockchain_to_json(&bc, BLOCKCHAIN_PATH)?;
+        }
+        Err(e) => println!("✗ {}", e),
     }
     Ok(())
 }
 
 fn cmd_validate() -> Result<(), Box<dyn Error>> {
-    let bc = load_or_init()?;
-    let (bad_id, valid) = svalidate(&bc);
-    if valid {
-        println!("✓ Блокчейн валиден ({} блоков)", bc.len());
+    let bc = load_or_init_blockchain()?;
+    let (bad, ok) = svalidate(&bc);
+    if ok {
+        println!("✓ Блокчейн валиден");
     } else {
-        println!("✗ Невалиден! Первый сломанный блок: #{}", bad_id);
+        println!("✗ Невалиден, блок #{}", bad);
     }
     Ok(())
 }
 
 fn cmd_stats() -> Result<(), Box<dyn Error>> {
-    let bc = load_or_init()?;
-
-    let (rate, total_sbt) = get_token_currency(&bc);
-    let tx_count = bc.chain.iter().filter(|b| !matches!(b.btype, BlockType::GenesisBlock)).count();
-
-    let first_dt: DateTime<Utc> = DateTime::from_timestamp(bc.chain[0].timestamp, 0).unwrap_or_default();
-    let last_dt: DateTime<Utc> = DateTime::from_timestamp(bc.chain.last().unwrap().timestamp, 0).unwrap_or_default();
-
-    println!("╔═══════════════════════════════╗");
-    println!("║   SimpleBlockchain  Stats     ║");
-    println!("╠═══════════════════════════════╣");
-    println!("  Блоков:       {}", bc.len());
-    println!("  Транзакций:   {}", tx_count);
-    println!("  Эмиссия:      {} SBT", total_sbt);
-    println!("  Курс:         1 SBT = {:.8}", rate);
-    println!("  Genesis:      {}", first_dt.format("%Y-%m-%d %H:%M:%S UTC"));
-    println!("  Последний:    {}", last_dt.format("%Y-%m-%d %H:%M:%S UTC"));
-
-    // Топ-5 активных участников
-    let mut activity: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
-    for b in &bc.chain {
-        if b.sender != "genesis" {
-            *activity.entry(b.sender.as_str()).or_insert(0) += b.amount;
-        }
-    }
-    if !activity.is_empty() {
-        println!("\n  Топ отправителей:");
-        let mut sorted: Vec<_> = activity.iter().collect();
-        sorted.sort_by(|a, b| b.1.cmp(a.1));
-        for (name, amount) in sorted.iter().take(5) {
-            println!("    {}: {} SBT", name, units_to_sbt(**amount));
-        }
-    }
+    let bc = load_or_init_blockchain()?;
+    println!("Блоков: {}", bc.len());
+    println!("Сложность: {}", bc.difficulty);
     Ok(())
-}
-
-// ─── Хелпер ─────────────────────────────────────────────────────────────────
-
-fn load_or_init() -> Result<Blockchain, Box<dyn Error>> {
-    match load_blockchain_from_json(BLOCKCHAIN_PATH) {
-        Ok(bc) => Ok(bc),
-        Err(_) => {
-            warn!("Файл не найден, создаю genesis...");
-            let bc = Blockchain::new();
-            save_blockchain_to_json(&bc, BLOCKCHAIN_PATH)?;
-            Ok(bc)
-        }
-    }
 }

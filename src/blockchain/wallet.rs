@@ -1,6 +1,7 @@
-use serde::{Deserialize, Serialize};
+use crate::blockchain::{Blockchain, get_balance, units_to_sbt};
+use crate::blockchain::sha256::hash_string_sha256;
 
-use super::{hash_string_sha256, Blockchain, get_balance, units_to_sbt};
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Wallet {

@@ -1,4 +1,4 @@
-use super::Blockchain;
+use crate::blockchain::blockchain::Blockchain;
 
 pub const SBT_UNIT: u64 = 1_000_000;
 
@@ -10,35 +10,34 @@ pub fn sbt_to_units(sbt: f64) -> u64 {
     (sbt * SBT_UNIT as f64).round() as u64
 }
 
-/// Баланс в наименьших единицах. Никогда не отрицательный.
+/// Баланс в наименьших единицах. Проходим по всем транзакциям всех блоков.
 pub fn get_balance(name: &str, blockchain: &Blockchain) -> u64 {
-    let received: u64 = blockchain
-        .chain
-        .iter()
-        .filter(|b| b.recipient == name)
-        .map(|b| b.amount)
-        .sum();
+    let mut received = 0u64;
+    let mut sent = 0u64;
 
-    let sent: u64 = blockchain
-        .chain
-        .iter()
-        .filter(|b| b.sender == name)
-        .map(|b| b.amount)
-        .sum();
-
+    for block in &blockchain.chain {
+        for tx in &block.transactions {
+            if tx.recipient == name {
+                received += tx.amount;
+            }
+            if tx.sender == name {
+                sent += tx.amount;
+            }
+        }
+    }
     received.saturating_sub(sent)
 }
 
-/// Суммарная эмиссия (только из genesis-блоков) и курс
+/// Суммарная эмиссия и курс (только транзакции, где sender == "genesis" или "base"? Но genesis блок пуст. Эмиссия обычно из mint команд. Считаем все исходящие от "base" транзакции как эмиссию)
 pub fn get_token_currency(blockchain: &Blockchain) -> (f64, f64) {
-    use super::BlockType;
-    let total_units: u64 = blockchain
-        .chain
-        .iter()
-        .filter(|b| matches!(b.btype, BlockType::GenesisBlock))
-        .map(|b| b.amount)
-        .sum();
-
+    let mut total_units = 0u64;
+    for block in &blockchain.chain {
+        for tx in &block.transactions {
+            if tx.sender == "base" {
+                total_units += tx.amount;
+            }
+        }
+    }
     let total_sbt = units_to_sbt(total_units);
     if total_sbt == 0.0 {
         return (0.0, 0.0);

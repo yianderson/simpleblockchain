@@ -1,13 +1,11 @@
-use std::error::Error;
-
-use log::info;
-use pretty_env_logger;
-
 mod app;
 mod blockchain;
+mod network;
 
-fn main() -> Result<(), Box<dyn Error>> {
+use pretty_env_logger;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     pretty_env_logger::init();
-    info!("SimpleBlockchain v0.2.0 starting");
+    println!("SimpleBlockchain v0.4.0 (P2P)");
     app::run()
 }

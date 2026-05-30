@@ -1,7 +1,6 @@
-use chrono::Utc;
+use crate::blockchain::sha256::hash_string_sha256;
+use crate::blockchain::transaction::Transaction;
 use serde::{Deserialize, Serialize};
-
-use super::sha256::hash_block_canonical;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum BlockType {
@@ -14,100 +13,89 @@ pub enum BlockType {
 pub struct Block {
     pub id: u64,
     pub btype: BlockType,
-    pub sender: String,
-    pub sender_addr: String,
-    pub recipient: String,
-    pub recipient_addr: String,
-    pub amount: u64,
+    pub transactions: Vec<Transaction>,
     pub lbhash: String,
     pub timestamp: i64,
+    pub nonce: u64,
+    pub hash: String,
 }
 
 impl Block {
-    pub fn new(
-        sender: &str,
-        sender_addr: &str,
-        recipient: &str,
-        recipient_addr: &str,
-        amount: u64,
-        blockchain: &super::Blockchain,
-    ) -> Self {
-        let last = blockchain.chain.last().expect("Chain cannot be empty");
-        Block {
-            id: last.id + 1,
-            btype: BlockType::NormalBlock,
-            sender: sender.to_string(),
-            sender_addr: sender_addr.to_string(),
-            recipient: recipient.to_string(),
-            recipient_addr: recipient_addr.to_string(),
-            amount,
-            lbhash: hash_block_canonical(last),
-            timestamp: Utc::now().timestamp(),
-        }
+    pub fn compute_hash(&self) -> String {
+        let txs_str = self.transactions
+            .iter()
+            .map(|tx| format!("{}:{}:{}:{}:{}:{}",
+                              tx.sender, tx.sender_addr, tx.recipient, tx.recipient_addr, tx.amount, tx.timestamp))
+            .collect::<Vec<_>>()
+            .join("|");
+        let data = format!(
+            "{}:{:?}:{}:{}:{}:{}",
+            self.id,
+            self.btype,
+            txs_str,
+            self.lbhash,
+            self.timestamp,
+            self.nonce
+        );
+        hash_string_sha256(&data)
     }
 
+    pub fn verify_pow(&self, difficulty: usize) -> bool {
+        if self.hash != self.compute_hash() {
+            return false;
+        }
+        let prefix = "0".repeat(difficulty);
+        self.hash.starts_with(&prefix)
+    }
+
+    /// Генезис-блок с одной транзакцией: genesis → base (1 триллион SBT)
     pub fn generate_genesis_block() -> Self {
-        Block {
-            id: 0,
-            btype: BlockType::GenesisBlock,
+        let genesis_tx = Transaction {
             sender: "genesis".to_string(),
             sender_addr: "0000000000000000000000000000000000000000000000000000000000000000".to_string(),
             recipient: "base".to_string(),
             recipient_addr: "0000000000000000000000000000000000000000000000000000000000000000".to_string(),
-            amount: 1_000_000_000_000,
-            lbhash: "0000000000000000000000000000000000000000000000000000000000000000".to_string(),
-            timestamp: Utc::now().timestamp(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Blockchain {
-    pub chain: Vec<Block>,
-}
-
-impl Blockchain {
-    pub fn new() -> Self {
-        Blockchain {
-            chain: vec![Block::generate_genesis_block()],
-        }
+            amount: 1_000_000_000_000,  // 1 000 000 SBT (если SBT_UNIT=1_000_000)
+            timestamp: 0,
+        };
+        let mut block = Block {
+            id: 0,
+            btype: BlockType::GenesisBlock,
+            transactions: vec![genesis_tx],
+            lbhash: "Hava Nagila!".to_string(),
+            timestamp: 0,
+            nonce: 0,
+            hash: String::new(),
+        };
+        block.hash = block.compute_hash();
+        block
     }
 
-    pub fn new_block(
-        &mut self,
-        sender: &str,
-        sender_addr: &str,
-        recipient: &str,
-        recipient_addr: &str,
-        amount: u64,
-    ) -> Result<(), String> {
-        let balance = super::get_balance(sender, self);
-        // "genesis" и "base" — системные адреса, balance у них особый
-        let is_system = sender == "genesis" || sender == "base";
-        if !is_system && balance < amount {
-            return Err(format!(
-                "Недостаточно средств: есть {} SBT, нужно {} SBT",
-                super::units_to_sbt(balance),
-                super::units_to_sbt(amount)
-            ));
+    pub fn mine_new_block(
+        id: u64,
+        btype: BlockType,
+        transactions: Vec<Transaction>,
+        lbhash: String,
+        timestamp: i64,
+        difficulty: usize,
+    ) -> Option<Self> {
+        let mut block = Block {
+            id,
+            btype,
+            transactions,
+            lbhash,
+            timestamp,
+            nonce: 0,
+            hash: String::new(),
+        };
+        while block.nonce < u64::MAX {
+            let hash = block.compute_hash();
+            if hash.starts_with(&"0".repeat(difficulty)) {
+                block.hash = hash;
+                return Some(block);
+            }
+            block.nonce += 1;
         }
-        if is_system && balance < amount {
-            return Err(format!(
-                "Недостаточно резерва: доступно {} SBT, нужно {} SBT",
-                super::units_to_sbt(balance),
-                super::units_to_sbt(amount)
-            ));
-        }
-        let block = Block::new(sender, sender_addr, recipient, recipient_addr, amount, self);
-        self.chain.push(block);
-        Ok(())
-    }
-
-    pub fn add_block(&mut self, block: Block) {
-        self.chain.push(block);
-    }
-
-    pub fn len(&self) -> usize {
-        self.chain.len()
+        None
     }
 }
