@@ -42,9 +42,8 @@ pub async fn handle_connection(
     peer_manager: PeerManager,
 ) {
     info!("Новое подключение от {}", addr);
-    peer_manager.add_peer(addr);
     let (reader, mut writer) = stream.split();
-    let mut reader = BufReader::new(reader);
+    let reader = BufReader::new(reader);
     let mut lines = reader.lines();
 
     loop {

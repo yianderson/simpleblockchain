@@ -1,25 +1,34 @@
 use crate::blockchain::transaction::Transaction;
-use std::collections::VecDeque;
+use std::collections::{VecDeque, HashSet};
 use serde::{Serialize, Deserialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Mempool {
     queue: VecDeque<Transaction>,
+    #[serde(skip)]
+    seen: HashSet<Transaction>,
 }
 
 impl Mempool {
     pub fn new() -> Self {
-        Mempool { queue: VecDeque::new() }
+        Mempool {
+            queue: VecDeque::new(),
+            seen: HashSet::new(),
+        }
     }
 
     pub fn add_transaction(&mut self, tx: Transaction) {
-        self.queue.push_back(tx);
+        if !self.seen.contains(&tx) {
+            self.seen.insert(tx.clone());
+            self.queue.push_back(tx);
+        }
     }
 
     pub fn take_transactions(&mut self, max: usize) -> Vec<Transaction> {
         let mut taken = Vec::new();
         for _ in 0..max {
             if let Some(tx) = self.queue.pop_front() {
+                self.seen.remove(&tx);
                 taken.push(tx);
             } else {
                 break;
@@ -38,14 +47,17 @@ impl Mempool {
 
     pub fn clear(&mut self) {
         self.queue.clear();
+        self.seen.clear();
     }
 
     pub fn peek_all(&self) -> Vec<Transaction> {
         self.queue.iter().cloned().collect()
     }
 
-    /// Удалить конкретную транзакцию (по значению, а не по ссылке)
     pub fn remove_transaction(&mut self, tx: &Transaction) {
-        self.queue.retain(|t| t != tx);
+        if let Some(pos) = self.queue.iter().position(|t| t == tx) {
+            self.queue.remove(pos);
+            self.seen.remove(tx);
+        }
     }
 }

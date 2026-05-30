@@ -3,7 +3,7 @@ use std::sync::Arc;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
-use log::{info, warn, error};
+use log::{info, warn, error, debug};
 use serde_json;
 use crate::blockchain::*;
 use crate::network::message::P2PMessage;
@@ -42,11 +42,14 @@ impl P2PNode {
     pub async fn connect_to(&self, target: SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
         let mut stream = TcpStream::connect(target).await?;
         info!("Подключились к {}", target);
-        let handshake = P2PMessage::Handshake { version: 1 };
-        let data = serde_json::to_string(&handshake).unwrap() + "\n";
+        let handshake = P2PMessage::Handshake {
+            version: 1,
+            p2p_port: self.listen_port,
+        };
+        let data = serde_json::to_string(&handshake)? + "\n";
         stream.write_all(data.as_bytes()).await?;
         let get_chain = P2PMessage::GetChain;
-        let data = serde_json::to_string(&get_chain).unwrap() + "\n";
+        let data = serde_json::to_string(&get_chain)? + "\n";
         stream.write_all(data.as_bytes()).await?;
         let node = self.clone();
         let peer_manager = self.peer_manager.clone();
@@ -56,11 +59,51 @@ impl P2PNode {
         Ok(())
     }
 
+    /// Рассылка всем пирам (кроме exclude)
+    pub async fn broadcast(&self, msg: P2PMessage, exclude: Option<SocketAddr>) {
+        let peers = self.peer_manager.get_peers();
+        if peers.is_empty() {
+            warn!("Broadcast: нет подключенных пиров");
+            return;
+        }
+        let msg_type = match msg {
+            P2PMessage::NewTransaction(_) => "NewTransaction",
+            P2PMessage::NewBlock(_) => "NewBlock",
+            _ => "unknown",
+        };
+        info!("Broadcast {} сообщения {} пирам", msg_type, peers.len());
+        for peer in peers {
+            if Some(peer) == exclude { continue; }
+            if let Err(e) = self.send_message(peer, msg.clone()).await {
+                error!("Не удалось отправить сообщение {}: {}", peer, e);
+            } else {
+                debug!("Сообщение отправлено пиру {}", peer);
+            }
+        }
+    }
+
+    async fn send_message(&self, target: SocketAddr, msg: P2PMessage) -> Result<(), Box<dyn std::error::Error>> {
+        let mut stream = TcpStream::connect(target).await?;
+        let data = serde_json::to_string(&msg)? + "\n";
+        stream.write_all(data.as_bytes()).await?;
+        Ok(())
+    }
+
+    pub async fn get_peers(&self) -> Vec<SocketAddr> {
+        self.peer_manager.get_peers()
+    }
+
     pub async fn handle_incoming_message(&self, from: SocketAddr, msg: P2PMessage) -> Option<P2PMessage> {
         match msg {
-            P2PMessage::Handshake { version } => {
-                info!("Handshake от {} версия {}", from, version);
-                None
+            P2PMessage::Handshake { version, p2p_port } => {
+                info!("Handshake от {} версия {}, его P2P порт: {}", from, version, p2p_port);
+                let real_addr = SocketAddr::new(from.ip(), p2p_port);
+                self.peer_manager.add_peer(real_addr);
+                info!("Пир {} добавлен в список", real_addr);
+                Some(P2PMessage::Handshake {
+                    version: 1,
+                    p2p_port: self.listen_port,
+                })
             }
             P2PMessage::GetChain => {
                 let blockchain = self.blockchain.lock().await;
@@ -71,30 +114,26 @@ impl P2PNode {
             P2PMessage::Chain(chain) => {
                 info!("Получена цепочка из {} блоков от {}", chain.len(), from);
                 let mut blockchain = self.blockchain.lock().await;
-                info!("Текущая длина цепочки: {}", blockchain.chain.len());
                 if chain.len() > blockchain.chain.len() {
-                    info!("Новая цепочка длиннее, проверяем генезис...");
                     if chain[0].hash == blockchain.chain[0].hash {
-                        info!("Генезис совпадает, заменяем цепочку");
-                        *blockchain = Blockchain::from_chain(chain, blockchain.difficulty);
-                        // Сохраняем в файл
-                        match save_blockchain_to_json(&blockchain, "blockchain.json") {
-                            Ok(_) => info!("Цепочка успешно сохранена в blockchain.json ({} блоков)", blockchain.chain.len()),
-                            Err(e) => error!("Ошибка сохранения цепочки: {}", e),
+                        let temp_bc = Blockchain::from_chain(chain.clone(), blockchain.difficulty);
+                        if crate::blockchain::validator::svalidate(&temp_bc).1 {
+                            *blockchain = temp_bc;
+                            let _ = save_blockchain_to_json(&blockchain, "blockchain.json");
+                            info!("Цепочка заменена на более длинную ({} блоков)", blockchain.chain.len());
+                        } else {
+                            warn!("Получена невалидная цепочка");
                         }
                     } else {
-                        warn!("Генезис не совпадает: наш {} vs полученный {}",
-                              &blockchain.chain[0].hash[..16], &chain[0].hash[..16]);
+                        warn!("Генезис не совпадает");
                     }
-                } else {
-                    warn!("Полученная цепочка не длиннее текущей");
                 }
                 None
             }
             P2PMessage::NewTransaction(tx) => {
-                info!("Новая транзакция от {}: {} → {}", from, tx.sender, tx.recipient);
+                info!("Новая транзакция от {}: {} -> {}", from, tx.sender, tx.recipient);
                 let mut blockchain = self.blockchain.lock().await;
-                blockchain.mempool.add_transaction(tx.clone());
+                blockchain.mempool.add_transaction(tx);
                 None
             }
             P2PMessage::NewBlock(block) => {
@@ -106,9 +145,7 @@ impl P2PNode {
                     for tx in &block.transactions {
                         blockchain.mempool.remove_transaction(tx);
                     }
-                    if let Err(e) = save_blockchain_to_json(&blockchain, "blockchain.json") {
-                        error!("Не удалось сохранить блокчейн после добавления блока: {}", e);
-                    }
+                    let _ = save_blockchain_to_json(&blockchain, "blockchain.json");
                     info!("Блок #{} принят и добавлен", block.id);
                 } else {
                     warn!("Блок #{} отклонён: невалидный", block.id);
@@ -130,18 +167,22 @@ impl P2PNode {
             P2PMessage::Blocks(blocks) => {
                 info!("Получено {} блоков от {}", blocks.len(), from);
                 let mut blockchain = self.blockchain.lock().await;
-                let mut changed = false;
+                let mut new_chain = blockchain.chain.clone();
+                let mut added = false;
                 for block in blocks {
-                    if block.id > blockchain.chain.len() as u64 {
-                        blockchain.chain.push(block);
-                        changed = true;
+                    if block.id == new_chain.len() as u64 && block.lbhash == new_chain.last().unwrap().hash {
+                        new_chain.push(block);
+                        added = true;
+                    } else {
+                        break;
                     }
                 }
-                if changed {
-                    if let Err(e) = save_blockchain_to_json(&blockchain, "blockchain.json") {
-                        error!("Не удалось сохранить блокчейн после получения блоков: {}", e);
-                    } else {
-                        info!("Добавленные блоки сохранены в файл");
+                if added && new_chain.len() > blockchain.chain.len() {
+                    let temp_bc = Blockchain::from_chain(new_chain.clone(), blockchain.difficulty);
+                    if crate::blockchain::validator::svalidate(&temp_bc).1 {
+                        *blockchain = temp_bc;
+                        let _ = save_blockchain_to_json(&blockchain, "blockchain.json");
+                        info!("Цепочка обновлена после получения блоков, теперь {} блоков", blockchain.chain.len());
                     }
                 }
                 None

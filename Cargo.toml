@@ -1,6 +1,6 @@
 [package]
 name = "simpleblockchain"
-version = "0.4.0"
+version = "0.6.0"
 edition = "2024"
 
 [dependencies]
@@ -13,6 +13,10 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 rayon = "1.10"
 tokio = { version = "1", features = ["full"] }
+axum = "0.7"
+tower = "0.4"
+tower-http = { version = "0.5", features = ["cors"] }
+reqwest = { version = "0.12", features = ["json"] }
 
 [[bin]]
 name = "blockchain"
