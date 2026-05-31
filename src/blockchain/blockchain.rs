@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 pub struct Blockchain {
     pub chain: Vec<Block>,
     pub difficulty: usize,
+    // ФИКС #9: #[serde(default)] — старые JSON без поля mempool десериализуются без паники
+    #[serde(default)]
     pub mempool: Mempool,
 }
 
@@ -67,6 +69,7 @@ impl Blockchain {
         Ok(())
     }
 
+    // Последовательный майнинг
     pub fn mine_block(&mut self, max_txs: usize) -> Result<Block, BlockchainError> {
         if self.mempool.is_empty() {
             return Err(BlockchainError::NoTransactions);
@@ -93,6 +96,7 @@ impl Blockchain {
         Ok(new_block)
     }
 
+    // ФИКС #3: параллельный майнинг теперь реально вызывается через флаг
     pub fn mine_block_parallel(&mut self, max_txs: usize) -> Result<Block, BlockchainError> {
         if self.mempool.is_empty() {
             return Err(BlockchainError::NoTransactions);
@@ -109,37 +113,38 @@ impl Blockchain {
         let timestamp = chrono::Utc::now().timestamp();
 
         let num_threads = rayon::current_num_threads();
-        let chunk_size = u64::MAX / num_threads as u64;
+        // ФИКС #4: небольшие чанки вместо одного огромного диапазона на поток —
+        // при малой сложности thread 0 найдёт nonce почти сразу и rayon
+        // остановит всех через find_map_any, а не будет ждать конца чанка
+        let chunk_size: u64 = 100_000;
 
-        let found = (0..num_threads)
-            .into_par_iter()
-            .find_map_any(|thread_id| {
-                let start = thread_id as u64 * chunk_size;
-                let end = if thread_id == num_threads - 1 {
-                    u64::MAX
-                } else {
-                    start + chunk_size
-                };
-                let mut nonce = start;
-                while nonce < end {
-                    let candidate = Block {
-                        id: new_id,
-                        btype: BlockType::NormalBlock,
-                        transactions: txs.clone(),
-                        lbhash: lbhash.clone(),
-                        timestamp,
-                        nonce,
-                        hash: String::new(),
-                    };
-                    let hash = candidate.compute_hash();
-                    if hash.starts_with(&"0".repeat(difficulty)) {
-                        let mut block = candidate;
-                        block.hash = hash;
-                        return Some(block);
+        let prefix = "0".repeat(difficulty);
+
+        let found = (0u64..)
+            .step_by(chunk_size as usize * num_threads)
+            .find_map(|base| {
+                (0..num_threads as u64).into_par_iter().find_map_any(|t| {
+                    let start = base + t * chunk_size;
+                    let end = start.saturating_add(chunk_size);
+                    for nonce in start..end {
+                        let candidate = Block {
+                            id: new_id,
+                            btype: BlockType::NormalBlock,
+                            transactions: txs.clone(),
+                            lbhash: lbhash.clone(),
+                            timestamp,
+                            nonce,
+                            hash: String::new(),
+                        };
+                        let hash = candidate.compute_hash();
+                        if hash.starts_with(&prefix) {
+                            let mut block = candidate;
+                            block.hash = hash;
+                            return Some(block);
+                        }
                     }
-                    nonce += 1;
-                }
-                None
+                    None
+                })
             });
 
         match found {

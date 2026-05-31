@@ -12,23 +12,28 @@ use crate::network::node::P2PNode;
 use crate::http;
 
 const BLOCKCHAIN_PATH: &str = "blockchain.json";
-const DEFAULT_NODE_URL: &str = "http://127.0.0.1:8080";
+const DEFAULT_NODE_URL: &str = "http://127.0.0.1:8088";
 
 #[derive(Parser)]
-#[command(name = "blockchain", about = "SimpleBlockchain CLI (client for P2P node)", version = "0.6.0")]
+#[command(
+    name = "blockchain",
+    // ФИКС #11: версия совпадает с Cargo.toml
+    about = "SimpleBlockchain CLI (P2P + HTTP)",
+    version = "0.6.0"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
-    /// URL of the blockchain node (e.g., http://127.0.0.1:8080)
     #[arg(short, long)]
     node_url: Option<String>,
 }
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Initialize new blockchain (local, requires node not running)
+    /// Инициализировать новый блокчейн
     Init { difficulty: usize },
-    /// Send tokens (via HTTP to node)
+
+    /// Отправить токены (через HTTP к ноде)
     Send {
         sender: String,
         recipient: String,
@@ -38,45 +43,58 @@ enum Commands {
         #[arg(long, default_value = "unknown")]
         recipient_addr: String,
     },
-    /// Mine a block (via HTTP)
+
+    /// Замайнить блок
+    // ФИКС #13: --parallel теперь реально передаётся в HTTP body
     Mine {
         #[arg(short, long, default_value_t = 10)]
         max_txs: usize,
+        /// Использовать параллельный майнинг (rayon)
         #[arg(long)]
         parallel: bool,
     },
-    /// Mempool operations
+
+    /// Управление мемпулом
     Mempool {
         #[command(subcommand)]
         cmd: MempoolCmd,
     },
-    /// Wallet operations (local only)
+
+    /// Операции с кошельком (локально)
     Wallet {
         #[command(subcommand)]
         cmd: WalletCmd,
     },
-    /// Check balance
+
+    /// Проверить баланс
     Balance { name: String },
-    /// Show blocks
+
+    /// Показать блоки
     Blocks { limit: usize },
-    /// Mint tokens (via HTTP)
+
+    /// Выпустить токены из резерва
     Mint { recipient: String, amount: f64 },
-    /// Validate blockchain (via HTTP)
+
+    /// Валидировать блокчейн
     Validate,
-    /// Show stats (via HTTP)
+
+    /// Статистика
     Stats,
-    /// Run node (daemon)
+
+    /// Запустить ноду (P2P + HTTP)
     Node {
         #[arg(short, long, default_value_t = 8000)]
         port: u16,
         #[arg(short, long)]
         connect: Vec<String>,
-        #[arg(long, default_value_t = 8080)]
+        #[arg(long, default_value_t = 8088)]
         http_port: u16,
     },
-    /// Connect to another node (via CLI, sends command to node)
+
+    /// Подключиться к другой ноде
     Connect { addr: String },
-    /// Show peers (via HTTP)
+
+    /// Показать пиров
     Peers,
 }
 
@@ -92,18 +110,19 @@ enum WalletCmd {
     Address { name: String, password: String },
 }
 
-// ==================== Локальные функции (для Init, Wallet, Node) ====================
+// ─── Локальные команды ───────────────────────────────────────────────────────
 
 fn cmd_init(difficulty: usize) -> Result<(), Box<dyn Error>> {
     let bc = Blockchain::new(difficulty);
     save_blockchain_to_json(&bc, BLOCKCHAIN_PATH)?;
-    println!("✓ Новый блокчейн создан: {} блоков", bc.len());
+    println!("✓ Блокчейн создан | difficulty={} | genesis hash={}", difficulty, bc.chain[0].hash);
     Ok(())
 }
 
 fn cmd_wallet_create(name: &str, password: &str) -> Result<(), Box<dyn Error>> {
     let w = Wallet::new(name, password);
-    println!("✓ Кошелёк создан\n  Имя: {}\n  Адрес: {}", name, w.address);
+    println!("✓ Кошелёк создан\n  Имя:    {}\n  Адрес:  {}", name, w.address);
+    println!("  ⚠ Сохрани пароль — восстановить нельзя!");
     Ok(())
 }
 
@@ -115,201 +134,137 @@ fn cmd_wallet_address(name: &str, password: &str) -> Result<(), Box<dyn Error>> 
 
 async fn run_node(port: u16, connect: Vec<String>, http_port: u16) -> Result<(), Box<dyn Error>> {
     let blockchain = Arc::new(tokio::sync::Mutex::new(
-        load_or_init_blockchain().expect("Failed to load blockchain")
+        load_or_init_blockchain().expect("Failed to load blockchain"),
     ));
     let node = P2PNode::new(blockchain.clone(), port);
 
-    // Запуск P2P сервера
-    let node_clone = node.clone();
+    let node_p2p = node.clone();
     tokio::spawn(async move {
-        if let Err(e) = node_clone.start_server().await {
-            eprintln!("Ошибка запуска P2P сервера: {}", e);
+        if let Err(e) = node_p2p.start_server().await {
+            eprintln!("Ошибка P2P: {}", e);
         }
     });
 
-    // Подключение к другим узлам
     for addr_str in connect {
-        if let Ok(addr) = addr_str.parse::<SocketAddr>() {
-            let node = node.clone();
-            tokio::spawn(async move {
-                if let Err(e) = node.connect_to(addr).await {
-                    eprintln!("Ошибка подключения к {}: {}", addr, e);
-                }
-            });
-        } else {
-            eprintln!("Неверный адрес: {}", addr_str);
+        match addr_str.parse::<SocketAddr>() {
+            Ok(addr) => {
+                let node = node.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = node.connect_to(addr).await {
+                        eprintln!("Ошибка подключения к {}: {}", addr, e);
+                    }
+                });
+            }
+            Err(_) => eprintln!("Неверный адрес: {}", addr_str),
         }
     }
 
-    // Запуск HTTP сервера
-    let node_for_http = node.clone();
+    let node_http = node.clone();
     tokio::spawn(async move {
-        if let Err(e) = http::run_http_server(blockchain, node_for_http, http_port).await {
-            eprintln!("Ошибка HTTP сервера: {}", e);
+        if let Err(e) = http::run_http_server(blockchain, node_http, http_port).await {
+            eprintln!("Ошибка HTTP: {}", e);
         }
     });
 
-    // Бесконечное ожидание
+    info!("Нода запущена | P2P={} | HTTP={}", port, http_port);
     loop {
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
     }
 }
 
-// ==================== Клиентские функции (через HTTP) ====================
+// ─── HTTP-клиентские команды ─────────────────────────────────────────────────
 
 async fn run_command(node_url: &str, cmd: Commands) -> Result<(), Box<dyn Error>> {
-    let client = Client::new();
+    let client = Client::builder()
+        .timeout(std::time::Duration::from_secs(300)) // майнинг может занять время
+        .build()?;
+
     match cmd {
-        Commands::Init { .. } => unreachable!(),
+        Commands::Init { .. } | Commands::Wallet { .. } | Commands::Node { .. } => unreachable!(),
+
         Commands::Send { sender, recipient, amount, password, recipient_addr } => {
             let body = json!({
-                "sender": sender,
-                "recipient": recipient,
-                "amount": amount,
-                "password": password,
+                "sender": sender, "recipient": recipient,
+                "amount": amount, "password": password,
                 "recipient_addr": recipient_addr
             });
-            let response = client.post(&format!("{}/transaction", node_url))
-                .json(&body)
-                .send()
-                .await?;
-            let status = response.status();
-            let text = response.text().await?;
-            if status.is_success() {
-                match serde_json::from_str::<serde_json::Value>(&text) {
-                    Ok(json) => println!("{}", serde_json::to_string_pretty(&json)?),
-                    Err(e) => println!("Ответ не JSON: {}\nТекст: {}", e, text),
-                }
-            } else {
-                println!("Ошибка HTTP {}: {}", status, text);
-            }
+            print_response(client.post(&format!("{}/transaction", node_url)).json(&body).send().await?).await?;
         }
+
+        // ФИКС #13: parallel реально передаётся в тело запроса
         Commands::Mine { max_txs, parallel } => {
+            println!("⛏ Майним блок... (parallel={}, это может занять время)", parallel);
             let body = json!({ "max_txs": max_txs, "parallel": parallel });
-            let response = client.post(&format!("{}/mine", node_url))
-                .json(&body)
-                .send()
-                .await?;
-            let status = response.status();
-            let text = response.text().await?;
-            if status.is_success() {
-                match serde_json::from_str::<serde_json::Value>(&text) {
-                    Ok(json) => println!("{}", serde_json::to_string_pretty(&json)?),
-                    Err(e) => println!("Ответ не JSON: {}\nТекст: {}", e, text),
-                }
-            } else {
-                println!("Ошибка HTTP {}: {}", status, text);
-            }
+            print_response(client.post(&format!("{}/mine", node_url)).json(&body).send().await?).await?;
         }
+
         Commands::Mempool { cmd } => match cmd {
-            MempoolCmd::List => {
-                let response = client.get(&format!("{}/mempool", node_url)).send().await?;
-                let text = response.text().await?;
-                match serde_json::from_str::<serde_json::Value>(&text) {
-                    Ok(json) => println!("{}", serde_json::to_string_pretty(&json)?),
-                    Err(e) => println!("Ошибка парсинга: {}\nТекст: {}", e, text),
-                }
-            }
-            MempoolCmd::Clear => {
-                let response = client.post(&format!("{}/mempool/clear", node_url)).send().await?;
-                let text = response.text().await?;
-                match serde_json::from_str::<serde_json::Value>(&text) {
-                    Ok(json) => println!("{}", serde_json::to_string_pretty(&json)?),
-                    Err(e) => println!("Ошибка парсинга: {}\nТекст: {}", e, text),
-                }
-            }
+            MempoolCmd::List => print_response(client.get(&format!("{}/mempool", node_url)).send().await?).await?,
+            MempoolCmd::Clear => print_response(client.post(&format!("{}/mempool/clear", node_url)).send().await?).await?,
         },
-        Commands::Wallet { .. } => unreachable!(),
+
         Commands::Balance { name } => {
-            let response = client.get(&format!("{}/balance/{}", node_url, name)).send().await?;
-            let text = response.text().await?;
-            match serde_json::from_str::<serde_json::Value>(&text) {
-                Ok(json) => println!("{}", serde_json::to_string_pretty(&json)?),
-                Err(e) => println!("Ошибка парсинга: {}\nТекст: {}", e, text),
-            }
+            print_response(client.get(&format!("{}/balance/{}", node_url, name)).send().await?).await?;
         }
+
         Commands::Blocks { limit } => {
-            let response = client.get(&format!("{}/blocks", node_url)).send().await?;
-            let text = response.text().await?;
+            let resp = client.get(&format!("{}/blocks", node_url)).send().await?;
+            let text = resp.text().await?;
             let blocks: serde_json::Value = serde_json::from_str(&text)?;
-            let blocks = if limit > 0 {
+            let output = if limit > 0 {
                 if let Some(arr) = blocks.as_array() {
-                    let len = arr.len();
-                    let start = if len > limit { len - limit } else { 0 };
-                    serde_json::Value::Array(arr[start..].to_vec())
-                } else {
-                    blocks
-                }
-            } else {
-                blocks
-            };
-            println!("{}", serde_json::to_string_pretty(&blocks)?);
+                    serde_json::Value::Array(arr.iter().take(limit).cloned().collect())
+                } else { blocks }
+            } else { blocks };
+            println!("{}", serde_json::to_string_pretty(&output)?);
         }
+
         Commands::Mint { recipient, amount } => {
+            println!("⛏ Mint — майним блок эмиссии...");
             let body = json!({ "recipient": recipient, "amount": amount });
-            let response = client.post(&format!("{}/mint", node_url))
-                .json(&body)
-                .send()
-                .await?;
-            let status = response.status();
-            let text = response.text().await?;
-            if status.is_success() {
-                match serde_json::from_str::<serde_json::Value>(&text) {
-                    Ok(json) => println!("{}", serde_json::to_string_pretty(&json)?),
-                    Err(e) => println!("Ответ не JSON: {}\nТекст: {}", e, text),
-                }
-            } else {
-                println!("Ошибка HTTP {}: {}", status, text);
-            }
+            print_response(client.post(&format!("{}/mint", node_url)).json(&body).send().await?).await?;
         }
+
         Commands::Validate => {
-            let response = client.get(&format!("{}/validate", node_url)).send().await?;
-            let text = response.text().await?;
-            match serde_json::from_str::<serde_json::Value>(&text) {
-                Ok(json) => println!("{}", serde_json::to_string_pretty(&json)?),
-                Err(e) => println!("Ошибка парсинга: {}\nТекст: {}", e, text),
-            }
+            print_response(client.get(&format!("{}/validate", node_url)).send().await?).await?;
         }
+
         Commands::Stats => {
-            let response = client.get(&format!("{}/stats", node_url)).send().await?;
-            let text = response.text().await?;
-            match serde_json::from_str::<serde_json::Value>(&text) {
-                Ok(json) => println!("{}", serde_json::to_string_pretty(&json)?),
-                Err(e) => println!("Ошибка парсинга: {}\nТекст: {}", e, text),
-            }
+            print_response(client.get(&format!("{}/stats", node_url)).send().await?).await?;
         }
-        Commands::Node { .. } => unreachable!(),
+
         Commands::Connect { addr } => {
             let body = json!({ "addr": addr });
-            let response = client.post(&format!("{}/connect", node_url))
-                .json(&body)
-                .send()
-                .await?;
-            let text = response.text().await?;
-            match serde_json::from_str::<serde_json::Value>(&text) {
-                Ok(json) => println!("{}", serde_json::to_string_pretty(&json)?),
-                Err(e) => println!("Ошибка парсинга: {}\nТекст: {}", e, text),
-            }
+            print_response(client.post(&format!("{}/connect", node_url)).json(&body).send().await?).await?;
         }
+
         Commands::Peers => {
-            let response = client.get(&format!("{}/peers", node_url)).send().await?;
-            let text = response.text().await?;
-            match serde_json::from_str::<serde_json::Value>(&text) {
-                Ok(json) => println!("{}", serde_json::to_string_pretty(&json)?),
-                Err(e) => println!("Ошибка парсинга: {}\nТекст: {}", e, text),
-            }
+            print_response(client.get(&format!("{}/peers", node_url)).send().await?).await?;
         }
     }
     Ok(())
 }
 
-// ==================== Точка входа ====================
+async fn print_response(resp: reqwest::Response) -> Result<(), Box<dyn Error>> {
+    let status = resp.status();
+    let text = resp.text().await?;
+    match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(json) => println!("{}", serde_json::to_string_pretty(&json)?),
+        Err(_) => println!("{}", text),
+    }
+    if !status.is_success() {
+        eprintln!("HTTP {}", status);
+    }
+    Ok(())
+}
+
+// ─── Точка входа ────────────────────────────────────────────────────────────
 
 fn load_or_init_blockchain() -> Result<Blockchain, BlockchainError> {
     match load_blockchain_from_json(BLOCKCHAIN_PATH) {
         Ok(bc) => Ok(bc),
         Err(_) => {
-            warn!("Файл блокчейна не найден, создаю genesis со сложностью 4...");
+            warn!("Создаю новый блокчейн (difficulty=4)...");
             let bc = Blockchain::new(4);
             save_blockchain_to_json(&bc, BLOCKCHAIN_PATH)?;
             Ok(bc)
@@ -321,15 +276,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let cli = Cli::parse();
     let node_url = cli.node_url.unwrap_or_else(|| DEFAULT_NODE_URL.to_string());
 
-    // Init и Wallet команды выполняются локально
     match &cli.command {
-        Commands::Init { difficulty } => {
-            return cmd_init(*difficulty);
-        }
+        Commands::Init { difficulty } => return cmd_init(*difficulty),
         Commands::Wallet { cmd } => {
             return match cmd {
                 WalletCmd::Create { name, password } => cmd_wallet_create(name, password),
-                WalletCmd:: Address { name, password } => cmd_wallet_address(name, password),
+                WalletCmd::Address { name, password } => cmd_wallet_address(name, password),
             };
         }
         Commands::Node { port, connect, http_port } => {
@@ -340,7 +292,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         _ => {}
     }
 
-    // Все остальные команды – HTTP-запросы к ноде
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(run_command(&node_url, cli.command))
 }
